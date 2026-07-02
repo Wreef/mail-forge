@@ -1,0 +1,13 @@
+# Airflow
+logs/
+*.pyc
+__pycache__/
+.env
+
+# Credenciais - NUNCA versionar
+*.json
+!include/**/schema*.json
+config/credentials/
+
+# Docker
+docker-compose.override.yaml
