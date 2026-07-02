@@ -1,0 +1,154 @@
+"""
+Script de teste: autenticação OAuth2, busca/extração de e-mail na Gmail API
+e gravação na tabela bronze.emails_raw.
+Objetivo: validar todo o fluxo de ponta a ponta antes de integrar essa
+lógica a um DAG do Airflow.
+"""
+
+import os
+import base64
+import hashlib
+from email.utils import parsedate_to_datetime
+
+import psycopg2
+import psycopg2.extras
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+
+
+CREDENTIALS_PATH = "include/credentials/credentials.json"
+TOKEN_PATH = "include/credentials/token.json"
+SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+SUBJECT_FILTER = "Utilidade Pública: Deficiência no abastecimento"
+
+DB_CONFIG = {
+    "host": "localhost",
+    "port": 5433,
+    "dbname": "mailforge",
+    "user": "mailforge",
+    "password": "mailforge_dev_pw",
+}
+
+
+def autenticar():
+    """Realiza o fluxo OAuth2 e retorna as credenciais autenticadas."""
+    creds = None
+
+    if os.path.exists(TOKEN_PATH):
+        from google.oauth2.credentials import Credentials
+        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+
+    if not creds or not creds.valid:
+        flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_PATH, SCOPES)
+        creds = flow.run_local_server(port=8081)
+
+        with open(TOKEN_PATH, "w") as token_file:
+            token_file.write(creds.to_json())
+
+    return creds
+
+
+def extrair_corpo(payload):
+    """Extrai o corpo em texto puro de uma mensagem do Gmail, lidando com estrutura multipart."""
+    if "parts" in payload:
+        for part in payload["parts"]:
+            if part["mimeType"] == "text/plain":
+                data = part["body"].get("data")
+                if data:
+                    return base64.urlsafe_b64decode(data).decode("utf-8")
+            if "parts" in part:
+                resultado = extrair_corpo(part)
+                if resultado:
+                    return resultado
+    else:
+        data = payload["body"].get("data")
+        if data:
+            return base64.urlsafe_b64decode(data).decode("utf-8")
+    return None
+
+
+def gerar_email_uid(gmail_message_id: str) -> str:
+    """Gera um ID determinístico (SHA-256) a partir do Message-ID do Gmail."""
+    return hashlib.sha256(gmail_message_id.encode("utf-8")).hexdigest()
+
+
+def gerar_content_hash(corpo: str) -> str:
+    """Gera um hash SHA-256 do corpo do e-mail, para detectar alterações futuras."""
+    return hashlib.sha256(corpo.encode("utf-8")).hexdigest()
+
+
+def conectar_banco():
+    """Abre uma conexão com o Postgres de dados do pipeline."""
+    return psycopg2.connect(**DB_CONFIG)
+
+
+def inserir_bronze(conn, dados: dict):
+    """Insere um registro na tabela bronze.emails_raw, ignorando duplicatas."""
+    query = """
+        INSERT INTO bronze.emails_raw (
+            email_uid, gmail_message_id, gmail_thread_id,
+            sender, recipient_to, recipient_cc, subject, received_at,
+            labels, body_raw, has_attachment, attachment_filenames,
+            airflow_run_id, content_hash
+        ) VALUES (
+            %(email_uid)s, %(gmail_message_id)s, %(gmail_thread_id)s,
+            %(sender)s, %(recipient_to)s, %(recipient_cc)s, %(subject)s, %(received_at)s,
+            %(labels)s, %(body_raw)s, %(has_attachment)s, %(attachment_filenames)s,
+            %(airflow_run_id)s, %(content_hash)s
+        )
+        ON CONFLICT (gmail_message_id) DO NOTHING;
+    """
+    with conn.cursor() as cur:
+        cur.execute(query, dados)
+    conn.commit()
+
+
+if __name__ == "__main__":
+    credenciais = autenticar()
+    service = build("gmail", "v1", credentials=credenciais)
+
+    query = f'subject:"{SUBJECT_FILTER}"'
+    resultado = service.users().messages().list(userId="me", q=query, maxResults=5).execute()
+    mensagens = resultado.get("messages", [])
+
+    if not mensagens:
+        print("Nenhum e-mail encontrado com esse assunto.")
+    else:
+        msg_id = mensagens[0]["id"]
+        mensagem_completa = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+
+        headers = mensagem_completa["payload"]["headers"]
+        header_dict = {h["name"]: h["value"] for h in headers}
+
+        corpo = extrair_corpo(mensagem_completa["payload"]) or ""
+
+        message_id_header = header_dict.get("Message-ID", "")
+        email_uid = gerar_email_uid(message_id_header)
+        content_hash = gerar_content_hash(corpo)
+
+        # Converte a data do formato do cabeçalho de e-mail (RFC 2822) para datetime real
+        received_at = parsedate_to_datetime(header_dict.get("Date"))
+
+        dados = {
+            "email_uid": email_uid,
+            "gmail_message_id": message_id_header,
+            "gmail_thread_id": mensagem_completa["threadId"],
+            "sender": header_dict.get("From"),
+            "recipient_to": psycopg2.extras.Json([header_dict.get("To")]),
+            "recipient_cc": psycopg2.extras.Json([header_dict.get("Cc")] if header_dict.get("Cc") else []),
+            "subject": header_dict.get("Subject"),
+            "received_at": received_at,
+            "labels": psycopg2.extras.Json(mensagem_completa.get("labelIds", [])),
+            "body_raw": corpo,
+            "has_attachment": False,
+            "attachment_filenames": psycopg2.extras.Json([]),
+            "airflow_run_id": "teste_manual",
+            "content_hash": content_hash,
+        }
+
+        conn = conectar_banco()
+        inserir_bronze(conn, dados)
+        conn.close()
+
+        print("Registro inserido (ou já existente) com sucesso!")
+        print("email_uid:", email_uid)
