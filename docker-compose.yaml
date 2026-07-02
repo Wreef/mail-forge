@@ -97,6 +97,23 @@ services:
       start_period: 5s
     restart: always
 
+  postgres-data:
+    image: postgres:13
+    environment:
+      POSTGRES_USER: mailforge
+      POSTGRES_PASSWORD: mailforge_dev_pw
+      POSTGRES_DB: mailforge
+    volumes:
+      - postgres-data-volume:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mailforge"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
   airflow-webserver:
     <<: *airflow-common
     command: webserver
@@ -223,3 +240,4 @@ services:
 
 volumes:
   postgres-db-volume:
+  postgres-data-volume:
