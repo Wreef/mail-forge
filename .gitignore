@@ -8,6 +8,7 @@ __pycache__/
 *.json
 !include/**/schema*.json
 config/credentials/
+include/credentials/
 
 # Docker
 docker-compose.override.yaml
