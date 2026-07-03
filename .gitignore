@@ -12,3 +12,4 @@ include/credentials/
 
 # Docker
 docker-compose.override.yaml
+.venv/
