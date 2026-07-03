@@ -19,7 +19,11 @@ from googleapiclient.discovery import build
 CREDENTIALS_PATH = "include/credentials/credentials.json"
 TOKEN_PATH = "include/credentials/token.json"
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-SUBJECT_FILTER = "Utilidade Pública: Deficiência no abastecimento"
+SUBJECT_FILTERS = [
+    "Utilidade Pública",
+    "Comprovação de Interrupção",
+    "Cancelamento de Interrupção",
+]
 
 DB_CONFIG = {
     "host": "localhost",
@@ -156,7 +160,7 @@ if __name__ == "__main__":
     credenciais = autenticar()
     service = build("gmail", "v1", credentials=credenciais)
 
-    query = f'subject:"{SUBJECT_FILTER}"'
+    query = "(" + " OR ".join([f'subject:"{filtro}"' for filtro in SUBJECT_FILTERS]) + ")"
     todos_ids = listar_todos_ids(service, query)
 
     print(f"Total de e-mails encontrados: {len(todos_ids)}\n")
