@@ -102,53 +102,88 @@ def inserir_bronze(conn, dados: dict):
         cur.execute(query, dados)
     conn.commit()
 
+def processar_mensagem(service, msg_id: str) -> dict:
+    """Busca uma mensagem completa na Gmail API e monta o dicionário pronto para inserção."""
+    mensagem_completa = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+
+    headers = mensagem_completa["payload"]["headers"]
+    header_dict = {h["name"]: h["value"] for h in headers}
+
+    corpo = extrair_corpo(mensagem_completa["payload"]) or ""
+
+    message_id_header = header_dict.get("Message-ID", "")
+    email_uid = gerar_email_uid(message_id_header)
+    content_hash = gerar_content_hash(corpo)
+    received_at = parsedate_to_datetime(header_dict.get("Date"))
+
+    return {
+        "email_uid": email_uid,
+        "gmail_message_id": message_id_header,
+        "gmail_thread_id": mensagem_completa["threadId"],
+        "sender": header_dict.get("From"),
+        "recipient_to": psycopg2.extras.Json([header_dict.get("To")]),
+        "recipient_cc": psycopg2.extras.Json([header_dict.get("Cc")] if header_dict.get("Cc") else []),
+        "subject": header_dict.get("Subject"),
+        "received_at": received_at,
+        "labels": psycopg2.extras.Json(mensagem_completa.get("labelIds", [])),
+        "body_raw": corpo,
+        "has_attachment": False,
+        "attachment_filenames": psycopg2.extras.Json([]),
+        "airflow_run_id": "teste_manual",
+        "content_hash": content_hash,
+    }
+
+
+def listar_todos_ids(service, query: str) -> list:
+    """Busca todos os IDs de mensagens que batem com a query, lidando com paginação."""
+    ids = []
+    page_token = None
+
+    while True:
+        resultado = service.users().messages().list(
+            userId="me", q=query, pageToken=page_token
+        ).execute()
+
+        ids.extend([m["id"] for m in resultado.get("messages", [])])
+        page_token = resultado.get("nextPageToken")
+
+        if not page_token:
+            break
+
+    return ids
 
 if __name__ == "__main__":
     credenciais = autenticar()
     service = build("gmail", "v1", credentials=credenciais)
 
     query = f'subject:"{SUBJECT_FILTER}"'
-    resultado = service.users().messages().list(userId="me", q=query, maxResults=5).execute()
-    mensagens = resultado.get("messages", [])
+    todos_ids = listar_todos_ids(service, query)
 
-    if not mensagens:
-        print("Nenhum e-mail encontrado com esse assunto.")
-    else:
-        msg_id = mensagens[0]["id"]
-        mensagem_completa = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+    print(f"Total de e-mails encontrados: {len(todos_ids)}\n")
 
-        headers = mensagem_completa["payload"]["headers"]
-        header_dict = {h["name"]: h["value"] for h in headers}
+    conn = conectar_banco()
+    inseridos = 0
+    ja_existentes = 0
 
-        corpo = extrair_corpo(mensagem_completa["payload"]) or ""
+    for msg_id in todos_ids:
+        dados = processar_mensagem(service, msg_id)
 
-        message_id_header = header_dict.get("Message-ID", "")
-        email_uid = gerar_email_uid(message_id_header)
-        content_hash = gerar_content_hash(corpo)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM bronze.emails_raw WHERE gmail_message_id = %s",
+                (dados["gmail_message_id"],)
+            )
+            ja_existia = cur.fetchone() is not None
 
-        # Converte a data do formato do cabeçalho de e-mail (RFC 2822) para datetime real
-        received_at = parsedate_to_datetime(header_dict.get("Date"))
-
-        dados = {
-            "email_uid": email_uid,
-            "gmail_message_id": message_id_header,
-            "gmail_thread_id": mensagem_completa["threadId"],
-            "sender": header_dict.get("From"),
-            "recipient_to": psycopg2.extras.Json([header_dict.get("To")]),
-            "recipient_cc": psycopg2.extras.Json([header_dict.get("Cc")] if header_dict.get("Cc") else []),
-            "subject": header_dict.get("Subject"),
-            "received_at": received_at,
-            "labels": psycopg2.extras.Json(mensagem_completa.get("labelIds", [])),
-            "body_raw": corpo,
-            "has_attachment": False,
-            "attachment_filenames": psycopg2.extras.Json([]),
-            "airflow_run_id": "teste_manual",
-            "content_hash": content_hash,
-        }
-
-        conn = conectar_banco()
         inserir_bronze(conn, dados)
-        conn.close()
 
-        print("Registro inserido (ou já existente) com sucesso!")
-        print("email_uid:", email_uid)
+        if ja_existia:
+            ja_existentes += 1
+            print(f"[JÁ EXISTIA] {dados['subject']} — {dados['sender']}")
+        else:
+            inseridos += 1
+            print(f"[NOVO] {dados['subject']} — {dados['sender']}")
+
+    conn.close()
+
+    print(f"\nResumo: {inseridos} novo(s) inserido(s), {ja_existentes} já existente(s).")
